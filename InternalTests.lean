@@ -1939,6 +1939,39 @@ open Lean Elab Command in
   unless ids.all (· == ids.head!) do
     throwError m!"The tokens for 'sharedVar' have different variable IDs: {ids}"
 
+open SubVerso.Highlighting in
+/-- The variable IDs of the tokens whose content is `name`, in source order. -/
+def SubVerso.Highlighting.Highlighted.varIds (hl : Highlighted) (name : String) : List Lean.Name :=
+  hl.tokenList.toList.filterMap fun tok =>
+    match tok.kind with
+    | .var id .. => if tok.content == name then some id.name else none
+    | _ => none
+
+open Lean Elab Command in
+-- Unrelated variables of different commands have different variable IDs, also when elaboration
+-- gives them the same free variable ID.
+#eval show CommandElabM Unit from do
+  let hl ← highlightCommandsFromSameState [
+    "def scopedIdF (x : Nat) : Nat := x",
+    "def scopedIdG (y : Nat) : Nat := y"]
+  let xs := hl.varIds "x"
+  let ys := hl.varIds "y"
+  unless xs.length == 2 && ys.length == 2 do
+    throwError m!"Expected two variable tokens each for 'x' and 'y', got {xs} and {ys}"
+  unless xs.all (· == xs.head!) && ys.all (· == ys.head!) do
+    throwError m!"Occurrences of one variable have different variable IDs: {xs} and {ys}"
+  if xs.head! == ys.head! then
+    throwError m!"The unrelated variables 'x' and 'y' have the same variable ID {xs.head!}"
+
+open Lean Elab Command in
+-- Highlighting the same command twice gives its variables the same variable IDs.
+#eval show CommandElabM Unit from do
+  let src := "def scopedIdStable (x : Nat) : Nat := x"
+  let first := (← highlightModuleStyle src).varIds "x"
+  let second := (← highlightModuleStyle src).varIds "x"
+  unless first == second do
+    throwError m!"Variable IDs differ between runs: {first} and {second}"
+
 end VarHoverTypes
 
 /-! # Point Diagnostic Extents -/
