@@ -25,12 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      # The test job has 8 version slots, so shards hold at most 8 versions.
+      # The test job has 8 version slots, so shards hold at most 8 versions. The runner has 16 GB of
+      # memory. Lean versions before 4.25 use 2 to 3.5 GB to compile SubVerso.Highlighting.Code,
+      # so 8 of them at once risks exhausting it, resulting in the kernel killing Lean. These are the
+      # versions without the module system, so the demodulized versions are in shards of 4. With the
+      # module system, it takes about 1.3 GB to compile.
       - name: Plan the test matrix
         id: plan
         run: |
           set -euo pipefail
-          matrix="$(jq -c --argjson shard 8 --arg runner nscloud-ubuntu-22.04-amd64-8x16 \
+          matrix="$(jq -c --argjson shard 8 --argjson demodulized_shard 4 \
+            --arg runner nscloud-ubuntu-22.04-amd64-8x16 \
             --slurpfile platforms .github/platform-versions.json \
             -f .github/lean-versions.jq .github/lean-versions.json)"
           jq . <<< "$matrix"
@@ -132,7 +137,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 8
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     # ci/test-version.sh keeps its work in $RUNNER_TEMP/subverso-ci and reads the prebuilt test
