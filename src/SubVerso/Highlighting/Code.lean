@@ -94,6 +94,13 @@ def AliasTable.get? (table : AliasTable) (ref : Lsp.RefIdent) : Option Lsp.RefId
 def AliasTable.insert (table : AliasTable) (ref representative : Lsp.RefIdent) : AliasTable :=
   { table with representatives := table.representatives.insert ref representative }
 
+/-- The variable ID that highlighted code shows for the free variable `id` of this table's command. -/
+def AliasTable.varId [Monad m] [MonadEnv m] (table : AliasTable) (id : FVarId) : m FVarId := do
+  let some representative := table.get? (← Compat.mkRefIdentFVar id)
+    | return table.scoped id
+  return (table.sharedId? representative).getD <|
+    Compat.refIdentCase representative (onFVar := table.scoped) (onConst := fun _ => table.scoped id)
+
 /--
 The final environment and the alias table for one command.
 
@@ -1528,6 +1535,10 @@ def exprKindCandidate [Monad m] [MonadReaderOf AliasTable m] [MonadReaderOf Cont
                 return some (.var shown tyStr none, prettySig)⟩)
           (onConst := fun x =>
             ⟨.const x "" none false none, do
+              -- A message from a declaration that failed to elaborate can refer to its constant,
+              -- which then has no signature to show.
+              unless (constEnv ci.env (← getEnv) x).contains x do
+                return some (.const x "" none false none, none)
               let (sig, prettySig) ← ppSig x
               let docs ← findDocString? (constEnv ci.env (← getEnv) x) x
               return some (.const x sig docs false none, prettySig)⟩)
@@ -1772,7 +1783,7 @@ where
             let v? ← h.val?.mapM render
             let v := v?.map (.text " := " ++ ·.indent 2) |>.getD .empty
             for x in h.names, fv in h.fvarIds do
-              let nk := .var ((← readThe AliasTable).scoped fv) t.toString none
+              let nk := .var (← (← readThe AliasTable).varId fv) t.toString none
               names := names.push ⟨nk, Compat.nameString x⟩
             hypotheses := hypotheses.push ⟨names, t ++ v, none⟩
           let conclusion ← render g.type
@@ -3098,12 +3109,40 @@ def messagesWithAliases (fileMap : FileMap) (trees : Array AliasedInfoTree) (mes
     out := out.push { message, aliases := (root?.map (·.2.2)).getD {} }
   return out
 
-def highlight (stx : Syntax) (messages : Array Message)
+/--
+Computes the aliased environment of each command's info tree and pairs the tree with it. Binders at
+source ranges in `binderIds` get the variable IDs recorded there. Returns the binder IDs after the
+last tree.
+-/
+def aliasTrees (binderIds : BinderIds) (trees : Array (Option Lean.Elab.InfoTree)) :
+    TermElabM (Array (Option AliasedInfoTree) × BinderIds) := do
+  let fileMap ← getFileMap
+  let env ← getEnv
+  return (trees.mapM (Option.mapM (AliasedInfoTree.ofTree fileMap env))).run binderIds |>.run
+
+/--
+Pairs each message with the alias table of the command that produced it.
+
+Pass the `trees` and `binderIds` that the commands were highlighted with. Highlighting a message with
+its table then gives its variables the IDs that they have in the highlighted commands.
+-/
+def aliasMessages (binderIds : BinderIds) (trees : Array (Option Lean.Elab.InfoTree))
+    (messages : Array Message) : TermElabM (Array AliasedMessage) := do
+  let (trees, _) ← aliasTrees binderIds trees
+  return messagesWithAliases (← getFileMap) (trees.filterMap id) messages
+
+/--
+Highlights `stx` like `highlight`. Binders at source ranges in `binderIds` get the variable IDs
+recorded there, so section variables get the IDs of their `variable` commands. Returns `binderIds`
+with the binders of `trees` added.
+-/
+def highlightWithBinderIds (binderIds : BinderIds) (stx : Syntax) (messages : Array Message)
     (trees : PersistentArray Lean.Elab.InfoTree)
     (suppressNamespaces : List Name := [])
-    (collectFormat : Bool := false) : TermElabM Highlighted := do
+    (collectFormat : Bool := false) : TermElabM (Highlighted × BinderIds) := do
   let fileMap ← getFileMap
-  let trees := AliasedInfoTree.ofEachTree fileMap (← getEnv) trees.toArray
+  let (trees, binderIds) ← aliasTrees binderIds (trees.toArray.map some)
+  let trees := trees.filterMap id
 
   let st ← HighlightState.ofMessages stx (messagesWithAliases fileMap trees messages)
 
@@ -3118,7 +3157,13 @@ def highlight (stx : Syntax) (messages : Array Message)
   }
   let ((), {output := output, ..}) ← withCommandEnv trees stx (highlight' trees stx true)
     |>.run ctxt |>.run infoTable |>.run st
-  pure <| .fromOutput output
+  pure (.fromOutput output, binderIds)
+
+def highlight (stx : Syntax) (messages : Array Message)
+    (trees : PersistentArray Lean.Elab.InfoTree)
+    (suppressNamespaces : List Name := [])
+    (collectFormat : Bool := false) : TermElabM Highlighted :=
+  Prod.fst <$> highlightWithBinderIds {} stx messages trees suppressNamespaces collectFormat
 
 /--
 Produces a `Highlighted` value corresponding to `stx`, including any unparsed
@@ -3185,9 +3230,7 @@ def highlightManyWithBinderIds (binderIds : BinderIds) (stxs : Array Syntax)
     (startPos? endPos? : Option Compat.String.Pos := none) :
     TermElabM (Array Highlighted × BinderIds) := do
   let fileMap ← getFileMap
-  let env ← getEnv
-  let (trees, binderIds) :=
-    (trees.mapM (Option.mapM (AliasedInfoTree.ofTree fileMap env))).run binderIds |>.run
+  let (trees, binderIds) ← aliasTrees binderIds trees
   let trees' := trees.filterMap id
   let infoTable : InfoTable := .ofInfoTrees trees'
   let blame := mkNullNode stxs
@@ -3410,7 +3453,8 @@ def highlightProofState (ci : ContextInfo) (goals : List MVarId)
 
 
 def highlightMessage (message : Message)
-    (suppressNamespaces : List Name := []) (collectFormat := false) :
+    (suppressNamespaces : List Name := []) (collectFormat := false)
+    (aliases? : Option AliasTable := none) :
     TermElabM Highlighted.Message := do
   let sigCache ← IO.mkRef {}
   let ctxt : Context := {
@@ -3420,11 +3464,14 @@ def highlightMessage (message : Message)
     collectFormat,
     sigCache
   }
-  let key :=
-    mixHash (hash message.fileName) <|
-    mixHash (hash (message.pos.line, message.pos.column)) <|
-    hash (← message.data.toString)
-  let aliases : AliasTable := { scope := .num `_msg key.toNat }
+  let aliases ← match aliases? with
+    | some aliases => pure aliases
+    | none => do
+      let key :=
+        mixHash (hash message.fileName) <|
+        mixHash (hash (message.pos.line, message.pos.column)) <|
+        hash (← message.data.toString)
+      pure { scope := .num `_msg key.toNat : AliasTable }
   let (contents, _) ← messageContents message |>.run aliases |>.run ctxt |>.run {} |>.run .empty
   let severity : Highlighted.Span.Kind :=
     match message.severity with

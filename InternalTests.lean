@@ -1972,6 +1972,93 @@ open Lean Elab Command in
   unless first == second do
     throwError m!"Variable IDs differ between runs: {first} and {second}"
 
+open Lean Elab Command in
+/-- Elaborates `input` and returns its commands, their info trees, and all messages. -/
+def elabForHighlighting (input : String) :
+    CommandElabM (Array Syntax × Array (Option InfoTree) × Array Message × FileMap) := do
+  let inputCtx := Parser.mkInputContext input "<input>"
+  let commandState : Command.State := { env := (← getEnv), maxRecDepth := (← get).maxRecDepth }
+  let (result, _) ← Compat.Frontend.processCommands mkNullNode
+    |>.run { inputCtx } |>.run { commandState, parserState := {}, cmdPos := 0 }
+  let items := result.items.filter (·.commandSyntax.getKind != ``Lean.Parser.Command.eoi)
+  let messages := items.flatMap (Compat.messageLogArray ·.messages)
+  return (items.map (·.commandSyntax), items.map (·.info.toArray[0]?), messages, inputCtx.fileMap)
+
+open SubVerso.Highlighting in
+/-- The variable IDs of the hypotheses named `name` in the goals of a message. -/
+partial def SubVerso.Highlighting.Highlighted.MessageContents.hypothesisIds
+    (msg : Highlighted.MessageContents Highlighted) (name : String) : List Lean.Name :=
+  match msg with
+  | .goal g => Compat.List.flatMap g.hypotheses.toList fun h => h.names.toList.filterMap fun tok =>
+    match tok.kind with
+    | .var id .. => if tok.content == name then some id.name else none
+    | _ => none
+  | .trace _ m children _ =>
+    m.hypothesisIds name ++ Compat.List.flatMap children.toList (·.hypothesisIds name)
+  | .append ms => Compat.List.flatMap ms.toList (·.hypothesisIds name)
+  | _ => []
+
+open Lean Elab Command in
+-- A message highlighted with the alias table of its command shows the variable IDs of the command.
+#eval show CommandElabM Unit from do
+  let (cmds, trees, messages, fileMap) ←
+    elabForHighlighting "example (msgVar : Nat) : msgVar = msgVar := by\n  trace_state\n  rfl"
+  runTermElabM fun _ => withTheReader Core.Context (fun ctx => { ctx with fileMap }) do
+    let (hls, _) ← Highlighting.highlightManyWithBinderIds {} cmds messages trees
+    let codeIds := (hls.foldl (· ++ ·) Highlighting.Highlighted.empty).varIds "msgVar" |>.eraseDups
+    let aliased ← Highlighting.aliasMessages {} trees messages
+    let some am := aliased[0]?
+      | throwError "Expected a message from `trace_state`"
+    let msg ← Highlighting.highlightMessage am.message (aliases? := some am.aliases)
+    let msgIds := msg.contents.hypothesisIds "msgVar" |>.eraseDups
+    unless codeIds.length == 1 && msgIds == codeIds do
+      throwError m!"The message shows variable IDs {msgIds}, but the code shows {codeIds}"
+
+open Lean Elab Command in
+-- A message about a recursive call is highlighted with its command's alias table, which maps the
+-- function's local to its constant. The terms of the message are still highlighted, and the call's
+-- argument has the variable ID that it has in the command.
+#eval show CommandElabM Unit from do
+  let (cmds, trees, messages, fileMap) ← elabForHighlighting <| String.intercalate "\n" [
+    "def recMsgCopies (x : α) : List α :=",
+    "  match (5 : Nat) with",
+    "  | 0 => []",
+    "  | recMsgLen + 1 => x :: recMsgCopies recMsgLen x"]
+  runTermElabM fun _ => withTheReader Core.Context (fun ctx => { ctx with fileMap }) do
+    let (hls, _) ← Highlighting.highlightManyWithBinderIds {} cmds messages trees
+    let codeIds := (hls.foldl (· ++ ·) Highlighting.Highlighted.empty).varIds "recMsgLen" |>.eraseDups
+    let aliased ← Highlighting.aliasMessages {} trees messages
+    let some am := aliased.find? (·.message.severity == .error)
+      | throwError "Expected an error message"
+    let msg ← Highlighting.highlightMessage am.message (aliases? := some am.aliases)
+    let toks := Highlighting.Highlighted.messageTokens.contentTokens msg.contents
+    let msgIds := toks.toList.filterMap fun tok =>
+      match tok.kind with
+      | .var id .. => if tok.content == "recMsgLen" then some id.name else none
+      | _ => none
+    unless toks.any (·.content == "recMsgCopies") do
+      throwError m!"The message's terms aren't highlighted: {toks.map (·.content)}"
+    unless codeIds.length == 1 && msgIds.eraseDups == codeIds do
+      throwError m!"The message shows variable IDs {msgIds}, but the code shows {codeIds}"
+
+open Lean Elab Command in
+-- A section variable keeps its variable ID when the commands that use it are highlighted separately
+-- with the binder IDs of the earlier highlighting.
+#eval show CommandElabM Unit from do
+  let (cmds, trees, _, fileMap) ←
+    elabForHighlighting "variable (sepVar : Nat)\n\ndef sepVarF := sepVar + 1\n\ndef sepVarG := sepVar + 2"
+  unless cmds.size == 3 do throwError "Expected three commands, got {cmds.size}"
+  runTermElabM fun _ => withTheReader Core.Context (fun ctx => { ctx with fileMap }) do
+    let (hl₁, ids) ← Highlighting.highlightManyWithBinderIds {} #[cmds[0]!] #[] #[trees[0]!]
+    let (hl₂, ids) ← Highlighting.highlightManyWithBinderIds ids #[cmds[1]!] #[] #[trees[1]!]
+    let some tree₃ := trees[2]!
+      | throwError "Expected an info tree for the third command"
+    let (hl₃, _) ← Highlighting.highlightWithBinderIds ids cmds[2]! #[] (PersistentArray.empty.push tree₃)
+    let join (hls : Array Highlighting.Highlighted) := hls.foldl (· ++ ·) Highlighting.Highlighted.empty
+    let found := (join hl₁).varIds "sepVar" ++ (join hl₂).varIds "sepVar" ++ hl₃.varIds "sepVar"
+    unless found.length == 3 && found.eraseDups.length == 1 do
+      throwError m!"Expected one variable ID for three tokens of 'sepVar', got {found}"
+
 end VarHoverTypes
 
 /-! # Point Diagnostic Extents -/
