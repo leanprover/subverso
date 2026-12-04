@@ -1989,12 +1989,13 @@ open SubVerso.Highlighting in
 partial def SubVerso.Highlighting.Highlighted.MessageContents.hypothesisIds
     (msg : Highlighted.MessageContents Highlighted) (name : String) : List Lean.Name :=
   match msg with
-  | .goal g => g.hypotheses.toList.flatMap fun h => h.names.toList.filterMap fun tok =>
+  | .goal g => Compat.List.flatMap g.hypotheses.toList fun h => h.names.toList.filterMap fun tok =>
     match tok.kind with
     | .var id .. => if tok.content == name then some id.name else none
     | _ => none
-  | .trace _ m children _ => m.hypothesisIds name ++ children.toList.flatMap (·.hypothesisIds name)
-  | .append ms => ms.toList.flatMap (·.hypothesisIds name)
+  | .trace _ m children _ =>
+    m.hypothesisIds name ++ Compat.List.flatMap children.toList (·.hypothesisIds name)
+  | .append ms => Compat.List.flatMap ms.toList (·.hypothesisIds name)
   | _ => []
 
 open Lean Elab Command in
