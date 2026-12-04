@@ -2048,6 +2048,203 @@ def assertMessageSpans (input : String) (messages : Array Message) (expected : S
 
 end PointDiagnosticExtents
 
+/-! # Highlighting in Groups of Commands -/
+section CommandGroups
+
+open SubVerso.Highlighting
+
+/-- A block of elaborated commands, with their info trees and messages. -/
+structure ElaboratedBlock where
+  fileMap : Lean.FileMap
+  cmds : Array Lean.Syntax
+  trees : Array (Option Lean.Elab.InfoTree)
+  messages : Array Lean.Message
+  endPos : Compat.String.Pos
+
+open Lean Elab Command in
+/-- Elaborates `input` as a sequence of commands in the current environment. -/
+def elabBlock (input : String) : CommandElabM ElaboratedBlock := do
+  let inputCtx := Parser.mkInputContext input "<input>"
+  let commandState : Command.State := { env := (← getEnv), maxRecDepth := (← get).maxRecDepth }
+  let (result, _) ← Compat.Frontend.processCommands mkNullNode
+    |>.run { inputCtx } |>.run { commandState, parserState := {}, cmdPos := 0 }
+  let items := result.items.filter (·.commandSyntax.getKind != ``Lean.Parser.Command.eoi)
+  return {
+    fileMap := inputCtx.fileMap
+    cmds := items.map (·.commandSyntax)
+    trees := items.map (·.info.toArray[0]?)
+    messages := result.items.foldl (init := #[]) (· ++ Compat.messageLogArray ·.messages)
+    endPos := Compat.String.endPos input
+  }
+
+/-- Whether `p` comes before `q`. -/
+def positionBefore (p q : Lean.Position) : Bool :=
+  p.line < q.line || (p.line == q.line && p.column < q.column)
+
+open Lean Elab Command in
+/-- Highlights all commands of `b` in one call of `highlightMany`. -/
+def highlightBlock (b : ElaboratedBlock) : CommandElabM (Array Highlighted) :=
+  runTermElabM fun _ =>
+    withTheReader Core.Context (fun ctx => { ctx with fileMap := b.fileMap }) do
+      highlightMany b.cmds b.messages b.trees (includeUnparsed := true)
+        (startPos? := some 0) (endPos? := some b.endPos)
+
+open Lean Elab Command in
+/--
+Highlights `b` in consecutive groups of commands with the given sizes, one call for each group.
+
+Each call gets the messages that start in its region. When `thread` is true, each call gets the
+binder IDs that the previous call returned. Otherwise, each call gets `{}`.
+-/
+def highlightBlockInGroups (b : ElaboratedBlock) (sizes : List Nat) (thread := true) :
+    CommandElabM (Array Highlighted) :=
+  runTermElabM fun _ =>
+    withTheReader Core.Context (fun ctx => { ctx with fileMap := b.fileMap }) do
+      let mut out := #[]
+      let mut binderIds : BinderIds := {}
+      let mut first := 0
+      for size in sizes do
+        let stop := first + size
+        let startPos : Compat.String.Pos :=
+          if first == 0 then 0
+          else (Internal.getTrailingOrTailPos? b.cmds[first - 1]!).getD 0
+        let endPos : Compat.String.Pos :=
+          if stop == b.cmds.size then b.endPos
+          else (Internal.getTrailingOrTailPos? b.cmds[stop - 1]!).getD b.endPos
+        let s := b.fileMap.toPosition startPos
+        let e := b.fileMap.toPosition endPos
+        let messages := b.messages.filter fun m =>
+          (first == 0 || !positionBefore m.pos s) && (stop == b.cmds.size || positionBefore m.pos e)
+        let (hls, binderIds') ← highlightManyWithBinderIds (if thread then binderIds else {})
+          (b.cmds.extract first stop) messages (b.trees.extract first stop)
+          (includeUnparsed := true) (startPos? := some startPos) (endPos? := some endPos)
+        out := out ++ hls
+        binderIds := binderIds'
+        first := stop
+      return out
+
+/-- All ways to split `n` commands into consecutive non-empty groups, as lists of group sizes. -/
+def groupSizes (n : Nat) : List (List Nat) := Id.run do
+  if n == 0 then return [[]]
+  let mut out := []
+  for cuts in [0:2 ^ (n - 1)] do
+    let mut sizes := #[]
+    let mut size := 0
+    for i in [0:n] do
+      size := size + 1
+      if i + 1 == n || cuts / 2 ^ i % 2 == 1 then
+        sizes := sizes.push size
+        size := 0
+    out := sizes.toList :: out
+  return out
+
+open Lean Elab Command in
+/--
+Checks that highlighting `input` in groups of commands gives the result of highlighting it in one
+call, for every split into groups when `allSplits` is true and for one command at a time otherwise.
+
+When `threadingMatters` is true, it also checks that one command at a time without threading the
+binder IDs gives a different result.
+-/
+def assertGroupsMatchBlock (input : String) (commands : Nat) (allSplits := false)
+    (threadingMatters := false) : CommandElabM Unit := do
+  let b ← elabBlock input
+  unless b.cmds.size == commands do
+    throwError m!"Expected {commands} commands, got {b.cmds.size}"
+  let batch ← highlightBlock b
+  let splits := if allSplits then groupSizes commands else [List.replicate commands 1]
+  for sizes in splits do
+    let grouped ← highlightBlockInGroups b sizes
+    unless grouped.size == batch.size do
+      throwError m!"Groups {sizes} gave {grouped.size} results, expected {batch.size}"
+    for i in [0:batch.size] do
+      unless grouped[i]! == batch[i]! do
+        throwError m!"Command {i} differs with groups {sizes}:\n{(toJson grouped[i]!).compress}\n---Expected:---\n{(toJson batch[i]!).compress}"
+  if threadingMatters then
+    let unthreaded ← highlightBlockInGroups b (List.replicate commands 1) (thread := false)
+    if unthreaded == batch then
+      throwError "Highlighting without threading binder IDs gave the same result"
+
+def sectionVariablesBlock : String := String.intercalate "\n" [
+  "section",
+  "variable {α : Type} (xs : List α) [Inhabited α]",
+  "def firstOr : α := xs.headD default",
+  "theorem firstOr_nil : firstOr ([] : List α) = default := rfl",
+  "example : firstOr xs = xs.headD default := by",
+  "  unfold firstOr",
+  "  rfl",
+  "end",
+  ""]
+
+def namespacesBlock : String := String.intercalate "\n" [
+  "universe u",
+  "namespace N",
+  "def g (n : Nat) : Nat := n * 2",
+  "def idU {β : Sort u} (b : β) : β := b",
+  "end N",
+  "open N in",
+  "#check g (idU 3)",
+  ""]
+
+def autoBoundBlock : String := String.intercalate "\n" [
+  "section",
+  "variable (n : Nat) {f : Nat → Nat}",
+  "def autoBound (xs : List α) : List α := xs.drop n",
+  "theorem autoBound_nil : autoBound n ([] : List β) = [] := by cases n <;> rfl",
+  "def usesF := f n",
+  "end",
+  ""]
+
+def parseErrorBlock : String := String.intercalate "\n" [
+  "def a := 1",
+  "def b : Nat :=",
+  "def c := 3",
+  "#check a",
+  "example : Nat := \"hi\"#check 2",
+  "def last := c"]
+
+def tacticsBlock : String := String.intercalate "\n" [
+  "theorem t (n : Nat) : n + 0 = n := by",
+  "  induction n with",
+  "  | zero => rfl",
+  "  | succ k ih =>",
+  "    simp",
+  "-- a comment between commands",
+  "def bad : Nat := \"oops\"",
+  "example (p q : Prop) (hp : p) (hq : q) : p ∧ q := by",
+  "  constructor",
+  "  · exact hp",
+  "  · exact hq",
+  ""]
+
+-- The last command logs a message in the first command's source.
+def earlierMessageBlock : String := String.intercalate "\n" [
+  "def target := 55",
+  "def inject (start fin : Nat) (str : String) : Lean.Elab.Command.CommandElabM Unit := do",
+  "  let stx := Lean.Syntax.atom (.synthetic ⟨start⟩ ⟨fin⟩) (String.mk [])",
+  "  Lean.logInfoAt stx str",
+  "elab \"inject_info\" : command => do",
+  "  inject 4 10 \"subverso_test\"",
+  "inject_info",
+  ""]
+
+-- Each command highlighted with the binder IDs of the commands before it gives the batch result,
+-- for every split of a small block into consecutive groups.
+#eval assertGroupsMatchBlock sectionVariablesBlock 6 (allSplits := true) (threadingMatters := true)
+#eval assertGroupsMatchBlock namespacesBlock 6 (allSplits := true)
+#eval assertGroupsMatchBlock autoBoundBlock 6 (allSplits := true) (threadingMatters := true)
+#eval assertGroupsMatchBlock parseErrorBlock 7 (allSplits := true)
+#eval assertGroupsMatchBlock tacticsBlock 3 (allSplits := true)
+#eval assertGroupsMatchBlock earlierMessageBlock 4 (allSplits := true)
+
+-- The same, one command at a time, for a larger block.
+#eval assertGroupsMatchBlock
+  (String.intercalate "\n"
+    [sectionVariablesBlock, namespacesBlock, autoBoundBlock, tacticsBlock, parseErrorBlock])
+  28 (threadingMatters := true)
+
+end CommandGroups
+
 /-! # Constant Signature Rendering -/
 section ConstSignatures
 

@@ -76,6 +76,8 @@ command's scope.
 structure BinderIds where
   ids : HashMap Lsp.Range FVarId := {}
 
+instance : Inhabited BinderIds := ⟨{}⟩
+
 /-- The variable ID of the binders at `range`, if a command has recorded one. -/
 def BinderIds.get? (binders : BinderIds) (range : Lsp.Range) : Option FVarId :=
   binders.ids[range]?
@@ -3159,26 +3161,33 @@ def highlightIncludingUnparsed (stx : Syntax) (messages : Array Message)
   pure <| .fromOutput output
 
 /--
-Highlights a sequence of syntaxes, each with its own info tree. Typically used for highlighting a
-module, where each command has its own corresponding tree.
+Highlights commands that follow earlier ones, given the binder IDs of the earlier commands, and
+returns the binder IDs after the last command.
 
-Each tree has its own alias table. A message is rendered with the table of the tree whose root
-syntax contains the message's start position.
+The commands of a block can be highlighted in consecutive groups, one call for each group. The
+results are those of one `highlightMany` call over the whole block when each call:
 
-When `includeUnparsed` is `true`, source text within the highlighted region that is not covered by
-the given syntaxes (e.g. text skipped by parse-error recovery) is included verbatim in the output.
-Such text is attributed to the syntax that follows it, and text after the final syntax to the final
-one. `startPos?` and `endPos?` delimit the region, defaulting to the span of the syntaxes.
+* gets the binder IDs that the previous call returned, or `{}` for the block's first group,
+* gets `includeUnparsed := true`,
+* has a region from the end of the previous group's last syntax to the end of its own last syntax,
+* gets only the messages that start in its region.
+
+The first group's region starts at the block's start, and the last group's region ends at the
+block's end. A message that starts where one region ends belongs to the next region. Otherwise, the
+parameters are as in `highlightMany`.
 -/
-def highlightMany (stxs : Array Syntax) (messages : Array Message)
+def highlightManyWithBinderIds (binderIds : BinderIds) (stxs : Array Syntax)
+    (messages : Array Message)
     (trees : Array (Option Lean.Elab.InfoTree))
     (suppressNamespaces : List Name := [])
     (collectFormat := false)
     (includeUnparsed := false)
-    (startPos? endPos? : Option Compat.String.Pos := none) : TermElabM (Array Highlighted) := do
+    (startPos? endPos? : Option Compat.String.Pos := none) :
+    TermElabM (Array Highlighted × BinderIds) := do
   let fileMap ← getFileMap
   let env ← getEnv
-  let trees := AliasedInfoTree.ofEachTree? fileMap env trees
+  let (trees, binderIds) :=
+    (trees.mapM (Option.mapM (AliasedInfoTree.ofTree fileMap env))).run binderIds |>.run
   let trees' := trees.filterMap id
   let infoTable : InfoTable := .ofInfoTrees trees'
   let blame := mkNullNode stxs
@@ -3210,7 +3219,7 @@ def highlightMany (stxs : Array Syntax) (messages : Array Message)
           hls := hls.modify (hls.size - 1) (· ++ tail)
     pure hls
   let (hls, _) ← act.run ctxt |>.run infoTable |>.run st
-  pure hls
+  pure (hls, binderIds)
 where
   go t stx : HighlightM Highlighted := withCurrHeartbeats do
     ((← read).sigCache.set {} : IO _)
@@ -3226,6 +3235,27 @@ where
     modifyGet fun (st : HighlightState) =>
       let st := st.resetCache
       (Highlighted.fromOutput st.output, { st with output := [] })
+
+/--
+Highlights a sequence of syntaxes, each with its own info tree. Typically used for highlighting a
+module, where each command has its own corresponding tree.
+
+Each tree has its own alias table. A message is rendered with the table of the tree whose root
+syntax contains the message's start position.
+
+When `includeUnparsed` is `true`, source text within the highlighted region that is not covered by
+the given syntaxes (e.g. text skipped by parse-error recovery) is included verbatim in the output.
+Such text is attributed to the syntax that follows it, and text after the final syntax to the final
+one. `startPos?` and `endPos?` delimit the region, defaulting to the span of the syntaxes.
+-/
+def highlightMany (stxs : Array Syntax) (messages : Array Message)
+    (trees : Array (Option Lean.Elab.InfoTree))
+    (suppressNamespaces : List Name := [])
+    (collectFormat := false)
+    (includeUnparsed := false)
+    (startPos? endPos? : Option Compat.String.Pos := none) : TermElabM (Array Highlighted) :=
+  (·.1) <$> highlightManyWithBinderIds {} stxs messages trees suppressNamespaces collectFormat
+    includeUnparsed startPos? endPos?
 
 
 /--
