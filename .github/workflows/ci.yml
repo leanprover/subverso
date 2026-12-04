@@ -22,7 +22,8 @@ jobs:
     outputs:
       namespace-matrix: ${{ steps.plan.outputs.namespace-matrix }}
       github-matrix: ${{ steps.plan.outputs.github-matrix }}
-      runners: ${{ steps.plan.outputs.runners }}
+      namespace-runners: ${{ steps.plan.outputs.namespace-runners }}
+      github-runners: ${{ steps.plan.outputs.github-runners }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -47,13 +48,16 @@ jobs:
           {
             echo "namespace-matrix=$(jq -c .namespace <<< "$matrices")"
             echo "github-matrix=$(jq -c .github <<< "$matrices")"
-            echo "runners=$(jq -c '[.[].include[].runner] | unique' <<< "$matrices")"
+            echo "namespace-runners=$(jq -c '[.namespace.include[].runner] | unique' <<< "$matrices")"
+            echo "github-runners=$(jq -c '[.github.include[].runner] | unique' <<< "$matrices")"
           } >> "$GITHUB_OUTPUT"
 
   # The test projects are built against the SubVerso under test with their own toolchains, so one
   # cache entry per kind of runner serves every Lean version under test. Each build root under
   # `.prebuild` has the layout of `.builds` and belongs to one (project, toolchain) pair.
-  prebuild:
+  #
+  # Each pool of runners has its own prebuild job, so that its test job waits only for it.
+  prebuild-namespace:
     needs: plan
     name: Prebuild test projects (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -61,8 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
-    steps:
+        runner: ${{ fromJSON(needs.plan.outputs.namespace-runners) }}
+    steps: &prebuild-steps
       - name: Install elan
         run: |
           set -o pipefail
@@ -135,11 +139,22 @@ jobs:
             .prebuild/*/*/*/no-mod/.lake
           key: ${{ steps.test-projects.outputs.cache-primary-key }}-partial
 
-  # The test jobs wait for the prebuild so that the cache holds the test projects. They also run
+  prebuild-github:
+    needs: plan
+    name: Prebuild test projects (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.github-runners) }}
+    steps: *prebuild-steps
+
+  # The test jobs wait for their prebuild so that the cache holds the test projects. They also run
   # when the prebuild fails. Each version's test run then builds the test projects itself and
   # reports the failure.
   test-namespace:
-    needs: [plan, prebuild]
+    needs: [plan, prebuild-namespace]
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
@@ -276,7 +291,7 @@ jobs:
           if-no-files-found: ignore
 
   test-github:
-    needs: [plan, prebuild]
+    needs: [plan, prebuild-github]
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
