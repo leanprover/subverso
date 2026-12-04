@@ -6,8 +6,9 @@
 #   modules  (default true) Whether the version supports the module system. When it is false,
 #            demodulize.py strips module syntax from the SubVerso sources before the build.
 #
-# The Linux versions are split in file order into shards of `$shard` versions. Each shard has one
-# runner with the label `$runner`.
+# The Linux versions are split in file order into shards. A shard holds `$shard` versions that
+# support the module system or `$demodulized_shard` versions that don't. Each shard has one runner
+# with the label `$runner`.
 #
 # Each entry of platform-versions.json describes one Lean version that CI tests on another
 # platform, on a runner of its own. These entries spot-check that running the toolchain's
@@ -19,8 +20,8 @@
 # The macOS runner is pinned to macos-15-intel, because executables that older Lean versions build
 # abort in dyld on the macOS 26 arm64 image.
 #
-# Usage: jq -c --argjson shard 8 --arg runner LABEL --slurpfile platforms platform-versions.json \
-#          -f lean-versions.jq lean-versions.json
+# Usage: jq -c --argjson shard 8 --argjson demodulized_shard 4 --arg runner LABEL \
+#          --slurpfile platforms platform-versions.json -f lean-versions.jq lean-versions.json
 
 def defaults: {modules: true};
 
@@ -64,7 +65,8 @@ def platform_entries:
 if type != "array" or length == 0 then error("lean-versions.json must be a non-empty array") else . end
 | map(normalize("lean-versions.json"; []))
 | if (map(.version) | unique | length) != length then error("lean-versions.json lists a version twice") else . end
-| (chunks($shard) | map(entry("linux \(range_name)"; $runner; "curl"))) + platform_entries
+| ((map(select(.modules | not)) | chunks($demodulized_shard)) + (map(select(.modules)) | chunks($shard))
+   | map(entry("linux \(range_name)"; $runner; "curl"))) + platform_entries
 | if any(.[]; (.versions | fromjson | length) > 8) then error("a matrix entry has more versions than the test job has slots") else . end
 | if any(.[]; .versions | fromjson | map(.version | slot_name) | (unique | length) != length) then error("two versions of a matrix entry have the same slot directory") else . end
 | if (map(.name) | unique | length) != length then error("two matrix entries have the same name") else . end

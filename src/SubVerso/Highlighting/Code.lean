@@ -42,11 +42,20 @@ structure AliasTable where
   representatives : HashMap Lsp.RefIdent Lsp.RefIdent := {}
   /--
   The shared variable IDs of alias classes whose binders have the source ranges of binders in
-  earlier commands, indexed by representative.
+  earlier commands, indexed by representative. These IDs are already qualified with the scope of
+  the earlier command.
   -/
   sharedIds : HashMap Lsp.RefIdent FVarId := {}
+  /--
+  A prefix for this command's variable IDs, which keeps them apart from other commands' variables.
+  -/
+  scope : Name := .anonymous
 
 instance : Inhabited AliasTable := ⟨{}⟩
+
+/-- Qualifies a variable ID from this table's command with the table's scope. -/
+def AliasTable.scoped (table : AliasTable) (id : FVarId) : FVarId :=
+  if table.scope.isAnonymous then id else ⟨table.scope ++ id.name⟩
 
 /-- The shared variable ID of the alias class of `representative`, if it has one. -/
 def AliasTable.sharedId? (table : AliasTable) (representative : Lsp.RefIdent) : Option FVarId :=
@@ -61,7 +70,8 @@ def AliasTable.share (table : AliasTable) (representative : Lsp.RefIdent) (share
 The variable IDs of the binders in a module's commands, indexed by the binders' source ranges.
 
 Binders in different commands that have the same source range are the same variable. Their
-variable ID comes from the first command that has a binder at that range.
+variable ID comes from the first command that has a binder at that range, qualified with that
+command's scope.
 -/
 structure BinderIds where
   ids : HashMap Lsp.Range FVarId := {}
@@ -887,18 +897,33 @@ where
       go more
 
 /--
+Identifies a command by its source position and text. This is used to distinguish its variable IDs.
+-/
+def commandScope (fileMap : FileMap) (trees : Array InfoTree) : Name := Id.run do
+  let some stx := trees.findSome? infoTreeRootSyntax?
+    | return .anonymous
+  let posHash :=
+    if let some pos := stx.getPos? then
+      let p := fileMap.toPosition pos
+      mixHash (hash p.line) (hash p.column)
+    else 0
+  let key := mixHash posHash (hash (stx.reprint.getD ""))
+  return .num `_cmd key.toNat
+
+/--
 Builds the aliased environment of a command from all of the command's info trees.
 
-The environment is `env` when the trees don't contain info nodes.
+The environment is `env` when the trees don't contain info nodes. The alias table's scope is the
+command's `commandScope`.
 
 The state holds the binders of the earlier commands. Some binders of this command have source
 ranges that are already in the state. Their shared IDs are the variable IDs from the state. The
-command's other binders are added to the state.
+command's other binders are added to the state, qualified with the command's scope.
 -/
 def AliasedEnv.ofTrees (fileMap : FileMap) (env : Environment) (trees : Array InfoTree) :
     StateM BinderIds AliasedEnv := do
   let refs := Server.findModuleRefs fileMap trees
-  let mut aliases := build refs
+  let mut aliases := { build refs with scope := commandScope fileMap trees }
   for (ident, info) in refs.toList do
     let some defn := info.definition
       | continue
@@ -907,7 +932,7 @@ def AliasedEnv.ofTrees (fileMap : FileMap) (env : Environment) (trees : Array In
       | continue
     match (← get).get? defn.range with
     | some shared => aliases := aliases.share representative shared
-    | none => modify (·.insert defn.range id)
+    | none => modify (·.insert defn.range (aliases.scoped id))
   return { env := infoTreesCommandEnv? trees |>.getD env, aliases }
 
 /-- Computes a suitable aliased environment for an info tree. -/
@@ -1487,7 +1512,7 @@ def exprKindCandidate [Monad m] [MonadReaderOf AliasTable m] [MonadReaderOf Cont
       if let some y := aliases.get? (← Compat.mkRefIdentFVar id) then
         return some <| Compat.refIdentCase y
           (onFVar := fun x =>
-            let shown := (aliases.sharedId? y).getD x
+            let shown := (aliases.sharedId? y).getD (aliases.scoped x)
             if (lctx.find? x).any (·.isAuxDecl) then
               ⟨.const x.name "" none false none, do
                 let (tyStr, _) ← ppVarType
@@ -1505,9 +1530,10 @@ def exprKindCandidate [Monad m] [MonadReaderOf AliasTable m] [MonadReaderOf Cont
               let docs ← findDocString? (constEnv ci.env (← getEnv) x) x
               return some (.const x sig docs false none, prettySig)⟩)
       else
-        return some ⟨.var id "" none, do
+        let shown := aliases.scoped id
+        return some ⟨.var shown "" none, do
           let (tyStr, prettySig) ← ppVarType
-          return some (.var id tyStr none, prettySig)⟩
+          return some (.var shown tyStr none, prettySig)⟩
     | Expr.const name _ =>
       return some ⟨.const name "" none false none, do
         let docs ← findDocString? (constEnv ci.env (← getEnv) name) name
@@ -1744,7 +1770,7 @@ where
             let v? ← h.val?.mapM render
             let v := v?.map (.text " := " ++ ·.indent 2) |>.getD .empty
             for x in h.names, fv in h.fvarIds do
-              let nk := .var fv t.toString none
+              let nk := .var ((← readThe AliasTable).scoped fv) t.toString none
               names := names.push ⟨nk, Compat.nameString x⟩
             hypotheses := hypotheses.push ⟨names, t ++ v, none⟩
           let conclusion ← render g.type
@@ -3364,7 +3390,11 @@ def highlightMessage (message : Message)
     collectFormat,
     sigCache
   }
-  let aliases : AliasTable := {}
+  let key :=
+    mixHash (hash message.fileName) <|
+    mixHash (hash (message.pos.line, message.pos.column)) <|
+    hash (← message.data.toString)
+  let aliases : AliasTable := { scope := .num `_msg key.toNat }
   let (contents, _) ← messageContents message |>.run aliases |>.run ctxt |>.run {} |>.run .empty
   let severity : Highlighted.Span.Kind :=
     match message.severity with
