@@ -20,8 +20,10 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      runners: ${{ steps.plan.outputs.runners }}
+      namespace-matrix: ${{ steps.plan.outputs.namespace-matrix }}
+      github-matrix: ${{ steps.plan.outputs.github-matrix }}
+      namespace-runners: ${{ steps.plan.outputs.namespace-runners }}
+      github-runners: ${{ steps.plan.outputs.github-runners }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -30,22 +32,32 @@ jobs:
       # so 8 of them at once risks exhausting it, resulting in the kernel killing Lean. These are the
       # versions without the module system, so the demodulized versions are in shards of 4. With the
       # module system, it takes about 1.3 GB to compile.
-      - name: Plan the test matrix
+      #
+      # macOS jobs run separately because they use runners from a different pool. Their shards hold
+      # 3 versions, so that CI occupies fewer of those runners at once.
+      - name: Plan the test matrices
         id: plan
         run: |
           set -euo pipefail
-          matrix="$(jq -c --argjson shard 8 --argjson demodulized_shard 4 \
+          matrices="$(jq -c --argjson shard 8 --argjson demodulized_shard 4 \
+            --argjson platform_shard 3 \
             --arg runner nscloud-ubuntu-22.04-amd64-8x16 \
             --slurpfile platforms .github/platform-versions.json \
             -f .github/lean-versions.jq .github/lean-versions.json)"
-          jq . <<< "$matrix"
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "runners=$(jq -c '[.include[].runner] | unique' <<< "$matrix")" >> "$GITHUB_OUTPUT"
+          jq . <<< "$matrices"
+          {
+            echo "namespace-matrix=$(jq -c .namespace <<< "$matrices")"
+            echo "github-matrix=$(jq -c .github <<< "$matrices")"
+            echo "namespace-runners=$(jq -c '[.namespace.include[].runner] | unique' <<< "$matrices")"
+            echo "github-runners=$(jq -c '[.github.include[].runner] | unique' <<< "$matrices")"
+          } >> "$GITHUB_OUTPUT"
 
   # The test projects are built against the SubVerso under test with their own toolchains, so one
   # cache entry per kind of runner serves every Lean version under test. Each build root under
   # `.prebuild` has the layout of `.builds` and belongs to one (project, toolchain) pair.
-  prebuild:
+  #
+  # Each pool of runners has its own prebuild job, so that its test job waits only for it.
+  prebuild-namespace:
     needs: plan
     name: Prebuild test projects (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -53,8 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
-    steps:
+        runner: ${{ fromJSON(needs.plan.outputs.namespace-runners) }}
+    steps: &prebuild-steps
       - name: Install elan
         run: |
           set -o pipefail
@@ -127,22 +139,33 @@ jobs:
             .prebuild/*/*/*/no-mod/.lake
           key: ${{ steps.test-projects.outputs.cache-primary-key }}-partial
 
-  # The test job waits for the prebuild so that the cache holds the test projects. It also runs
+  prebuild-github:
+    needs: plan
+    name: Prebuild test projects (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.github-runners) }}
+    steps: *prebuild-steps
+
+  # The test jobs wait for their prebuild so that the cache holds the test projects. They also run
   # when the prebuild fails. Each version's test run then builds the test projects itself and
   # reports the failure.
-  test:
-    needs: [plan, prebuild]
+  test-namespace:
+    needs: [plan, prebuild-namespace]
     if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       max-parallel: 8
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.namespace-matrix) }}
 
     # ci/test-version.sh keeps its work in $RUNNER_TEMP/subverso-ci and reads the prebuilt test
     # projects from .prebuild in the workspace.
-    steps:
+    steps: &test-steps
       - name: Install elan (official script)
         if: matrix.install == 'curl'
         run: |
@@ -263,27 +286,38 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: failed-versions-${{ strategy.job-index }}-attempt-${{ github.run_attempt }}
+          name: failed-versions-${{ github.job }}-${{ strategy.job-index }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/subverso-ci/failed
           if-no-files-found: ignore
 
+  test-github:
+    needs: [plan, prebuild-github]
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.github-matrix) }}
+    steps: *test-steps
+
   # The required status checks name these two jobs.
   no-module-complete:
-    needs: test
+    needs: [test-namespace, test-github]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: "Check matrix result"
-        if: needs.test.result != 'success'
+        if: needs.test-namespace.result != 'success' || needs.test-github.result != 'success'
         run: exit 1
       - run: echo "All tests passed"
 
   module-complete:
-    needs: test
+    needs: [test-namespace, test-github]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: "Check matrix result"
-        if: needs.test.result != 'success'
+        if: needs.test-namespace.result != 'success' || needs.test-github.result != 'success'
         run: exit 1
       - run: echo "All tests passed"

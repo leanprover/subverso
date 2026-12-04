@@ -1,5 +1,6 @@
-# Turns lean-versions.json and platform-versions.json into the matrix for the `test` job in
-# workflows/ci.yml.
+# Turns lean-versions.json and platform-versions.json into the matrices for the `test-namespace`
+# and `test-github` jobs in workflows/ci.yml. The output is an object with the field `namespace`
+# for `test-namespace` and the field `github` for `test-github`.
 #
 # Each entry of lean-versions.json describes one Lean version that CI tests on Linux:
 #   version  (required) The Lean release, as written after `leanprover/lean4:` in a toolchain file.
@@ -11,17 +12,21 @@
 # with the label `$runner`.
 #
 # Each entry of platform-versions.json describes one Lean version that CI tests on another
-# platform, on a runner of its own. These entries spot-check that running the toolchain's
-# command-line tools works there. An entry has the fields above and three more, all required:
+# platform. These entries spot-check that running the toolchain's command-line tools works there.
+# An entry has the fields above and three more, all required:
 #   platform  A short name for the platform and the install method. It starts the job's name.
 #   runner    The runner label.
 #   install   How Elan is installed: `curl` for the official script, `brew` for Homebrew.
 #
+# Entries with the same platform, runner and install method are split in file order into shards of
+# `$platform_shard` versions.
+#
 # The macOS runner is pinned to macos-15-intel, because executables that older Lean versions build
 # abort in dyld on the macOS 26 arm64 image.
 #
-# Usage: jq -c --argjson shard 8 --argjson demodulized_shard 4 --arg runner LABEL \
-#          --slurpfile platforms platform-versions.json -f lean-versions.jq lean-versions.json
+# Usage: jq -c --argjson shard 8 --argjson demodulized_shard 4 --argjson platform_shard 3 \
+#          --arg runner LABEL --slurpfile platforms platform-versions.json \
+#          -f lean-versions.jq lean-versions.json
 
 def defaults: {modules: true};
 
@@ -57,17 +62,22 @@ def platform_entries:
   | map(normalize("platform-versions.json"; ["platform", "runner", "install"])
         | require_string("platform-versions.json"; "platform")
         | require_string("platform-versions.json"; "runner")
-        | if .install != "curl" and .install != "brew" then error("platform-versions.json: install must be curl or brew in \(tojson)") else . end
-        | . as $e
-        | [del(.platform, .runner, .install)]
-        | entry("\($e.platform) \($e.version)"; $e.runner; $e.install));
+        | if .install != "curl" and .install != "brew" then error("platform-versions.json: install must be curl or brew in \(tojson)") else . end)
+  | [group_by([.platform, .runner, .install])[] | chunks($platform_shard)[]
+     | . as $shard
+     | map(del(.platform, .runner, .install))
+     | entry("\($shard[0].platform) \($shard | map(.version) | join(", "))"; $shard[0].runner; $shard[0].install)];
+
+def check_entries:
+  if any(.[]; (.versions | fromjson | length) > 8) then error("a matrix entry has more versions than the test job has slots") else . end
+  | if any(.[]; .versions | fromjson | map(.version | slot_name) | (unique | length) != length) then error("two versions of a matrix entry have the same slot directory") else . end;
 
 if type != "array" or length == 0 then error("lean-versions.json must be a non-empty array") else . end
 | map(normalize("lean-versions.json"; []))
 | if (map(.version) | unique | length) != length then error("lean-versions.json lists a version twice") else . end
 | ((map(select(.modules | not)) | chunks($demodulized_shard)) + (map(select(.modules)) | chunks($shard))
-   | map(entry("linux \(range_name)"; $runner; "curl"))) + platform_entries
-| if any(.[]; (.versions | fromjson | length) > 8) then error("a matrix entry has more versions than the test job has slots") else . end
-| if any(.[]; .versions | fromjson | map(.version | slot_name) | (unique | length) != length) then error("two versions of a matrix entry have the same slot directory") else . end
+   | map(entry("linux \(range_name)"; $runner; "curl"))) as $linux
+| platform_entries as $platforms
+| ($linux + $platforms | check_entries)
 | if (map(.name) | unique | length) != length then error("two matrix entries have the same name") else . end
-| {include: .}
+| {namespace: {include: $linux}, github: {include: $platforms}}
