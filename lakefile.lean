@@ -93,6 +93,28 @@ open Lean Elab Command in
     else
       elabCommand <| ← `(def $fetchSetupJson (_mod : Lake.Module) : Lake.FetchM (Lake.Job (Option Lean.Json)) :=
         pure (Lake.Job.pure none))
+
+-- Defines `fetchImportsTrace`, which fetches the combined trace of all artifacts of a module's
+-- transitive imports, including server oleans (docstrings) and the IR of private imports. The
+-- extractor loads these, but they can change while the module's own olean stays the same, and the
+-- server setup job does not provide a proper trace. The trace is `none` on toolchains without
+-- `importAllArts`.
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  -- Only the module facet for newer Lake versions uses this definition
+  if env.contains `Lake.buildFileUnlessUpToDate' then
+    let fetchImportsTrace := mkIdent `fetchImportsTrace
+    if env.contains `Lake.Module.importAllArts && env.contains `Lake.Module.transImports &&
+        env.contains `Lake.Job.getTrace && env.contains `Lake.Job.mixArray then
+      elabCommand <| ← `(def $fetchImportsTrace (mod : Lake.Module) : Lake.FetchM (Lake.Job (Option Lake.BuildTrace)) := do
+        let imports ← (← mod.transImports.fetch).await
+        let importsJob := Lake.Job.mixArray (traceCaption := s!"{mod.name}:highlighted imports")
+          (← imports.mapM (·.importAllArts.fetch))
+        importsJob.mapM (sync := true) fun _ => pure (some importsJob.getTrace))
+    else
+      elabCommand <| ← `(def $fetchImportsTrace (_mod : Lake.Module) : Lake.FetchM (Lake.Job (Option Lake.BuildTrace)) :=
+        pure (Lake.Job.pure none))
 end Compat
 
 def nightly? (version : String) : Option (Nat × Nat × Nat) := do
@@ -218,6 +240,7 @@ else
     let exeJob ← «subverso-extract-mod».fetch
     let modJob ← mod.olean.fetch
     let setupJob ← Compat.fetchSetupJson mod
+    let importsJob ← Compat.fetchImportsTrace mod
     let suppNS := (← IO.getEnv "SUBVERSO_SUPPRESS_NAMESPACES").getD ""
 
     let buildDir := ws.root.buildDir
@@ -227,34 +250,39 @@ else
 
     exeJob.bindM fun exeFile =>
       modJob.bindM fun oleanFile =>
-        setupJob.mapM fun setup? => do
-          -- Every module's job writes the same namespace file, so it's trace can be independent of
-          -- the module's content. This prevents builds from clobbering each other.
-          setTrace (Compat.traceOfHash (.ofString suppNS))
-          buildFileUnlessUpToDate' (text := true) nsFile do
-            IO.FS.createDirAll (buildDir / "highlighted")
-            IO.FS.writeFile nsFile suppNS
+        importsJob.bindM fun importsTrace? =>
+          setupJob.mapM fun setup? => do
+            -- Every module's job writes the same namespace file, so it's trace can be independent of
+            -- the module's content. This prevents builds from clobbering each other.
+            setTrace (Compat.traceOfHash (.ofString suppNS))
+            buildFileUnlessUpToDate' (text := true) nsFile do
+              IO.FS.createDirAll (buildDir / "highlighted")
+              IO.FS.writeFile nsFile suppNS
 
-          -- Rebuild when the SubVerso executable, the module's source, or the compiled module
-          -- changes. Changes to the source code that don't change the olean must also be reflected
-          -- in semantically-highlighted source, so the Lean file is important here.
-          addTrace (← computeTrace exeFile)
-          addTrace (← computeTrace (TextFilePath.mk mod.leanFile))
-          addTrace (← computeTrace oleanFile)
-          addTrace (← computeTrace (TextFilePath.mk nsFile))
+            -- Rebuild when the SubVerso executable, the module's source, or the compiled module
+            -- changes. Changes to the source code that don't change the olean must also be reflected
+            -- in semantically-highlighted source, so the Lean file is important here.
+            addTrace (← computeTrace exeFile)
+            addTrace (← computeTrace (TextFilePath.mk mod.leanFile))
+            addTrace (← computeTrace oleanFile)
+            addTrace (← computeTrace (TextFilePath.mk nsFile))
+            -- Rebuild when an imported module's artifacts change. Hovers show imported docstrings,
+            -- which live in server oleans that can change while this module's olean does not.
+            if let some importsTrace := importsTrace? then
+              addTrace importsTrace
 
-          Compat.buildJsonFile mod.pkg hlFile do
-            let mut args := #["--suppress-namespaces", nsFile.toString, mod.name.toString, hlFile.toString]
-            if let some setup := setup? then
-              IO.FS.createDirAll (setupFile.parent.getD buildDir)
-              IO.FS.writeFile setupFile setup.compress
-              args := #["--setup", setupFile.toString] ++ args
-            proc {
-              cmd := exeFile.toString
-              args
-              env := ← getAugmentedEnv
-            }
-          pure hlFile
+            Compat.buildJsonFile mod.pkg hlFile do
+              let mut args := #["--suppress-namespaces", nsFile.toString, mod.name.toString, hlFile.toString]
+              if let some setup := setup? then
+                IO.FS.createDirAll (setupFile.parent.getD buildDir)
+                IO.FS.writeFile setupFile setup.compress
+                args := #["--setup", setupFile.toString] ++ args
+              proc {
+                cmd := exeFile.toString
+                args
+                env := ← getAugmentedEnv
+              }
+            pure hlFile
 
 meta if Compat.useOldMixArray then
   library_facet highlighted lib : FilePath := do
