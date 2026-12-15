@@ -7,6 +7,9 @@
 # the module system, docstrings live in `.olean.server` files, so editing one can leave the
 # importing module's `.olean` unchanged.
 #
+# `Lib` reaches `Lib.Core` only through `Lib.Bridge`, which re-exports it. Editing the docstring
+# leaves `Lib.Bridge`'s artifacts unchanged too, so the test fails if only direct imports are traced.
+#
 # The test project is created in `.builds/imported-docstrings`, with the repository's Lean
 # toolchain. It runs once with Lake's artifact cache disabled and once with it enabled.
 
@@ -59,10 +62,12 @@ run_case() {
   } > lakefile.lean
 
   if [ "$modules" = true ]; then
-    printf 'module\npublic import Lib.Core\npublic def useIt (n : Nat) : Nat := doubleIt n\n' > Lib.lean
+    printf 'module\npublic import Lib.Bridge\npublic def useIt (n : Nat) : Nat := doubleIt n\n' > Lib.lean
+    printf 'module\npublic import Lib.Core\n' > Lib/Bridge.lean
     printf 'module\n/-- Original documentation. -/\npublic def doubleIt (n : Nat) : Nat := n * 2\n' > Lib/Core.lean
   else
-    printf 'import Lib.Core\ndef useIt (n : Nat) : Nat := doubleIt n\n' > Lib.lean
+    printf 'import Lib.Bridge\ndef useIt (n : Nat) : Nat := doubleIt n\n' > Lib.lean
+    printf 'import Lib.Core\n' > Lib/Bridge.lean
     printf '/-- Original documentation. -/\ndef doubleIt (n : Nat) : Nat := n * 2\n' > Lib/Core.lean
   fi
 
