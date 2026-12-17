@@ -113,9 +113,12 @@ jobs:
         if: steps.test-projects.outputs.cache-hit != 'true'
         run: lake build subverso-tests
 
+      # The arm64 macOS runner has 7 GB of memory, which fits two of these builds at a time.
       - name: Prebuild the test projects
         id: prebuild
         if: steps.test-projects.outputs.cache-hit != 'true'
+        env:
+          SUBVERSO_CI_PREBUILD_JOBS: ${{ matrix.runner == 'macos-15' && '2' || '' }}
         run: bash ci/prebuild.sh
 
       - name: Save the prebuilt test projects
