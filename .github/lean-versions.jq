@@ -21,8 +21,9 @@
 # Entries with the same platform, runner and install method are split in file order into shards of
 # `$platform_shard` versions.
 #
-# The macOS runner is pinned to macos-15-intel, because executables that older Lean versions build
-# abort in dyld on the macOS 26 arm64 image.
+# The macOS runners are pinned to macOS 15, because executables that older Lean versions build
+# abort in dyld on the macOS 26 arm64 image. The Homebrew entries run on arm64, where Homebrew
+# provides prebuilt bottles.
 #
 # Usage: jq -c --argjson shard 8 --argjson demodulized_shard 4 --argjson platform_shard 3 \
 #          --arg runner LABEL --slurpfile platforms platform-versions.json \

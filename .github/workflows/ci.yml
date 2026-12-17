@@ -166,6 +166,8 @@ jobs:
     # ci/test-version.sh keeps its work in $RUNNER_TEMP/subverso-ci and reads the prebuilt test
     # projects from .prebuild in the workspace.
     steps: &test-steps
+      - uses: actions/checkout@v7.0.1
+
       - name: Install elan (official script)
         if: matrix.install == 'curl'
         run: |
@@ -189,8 +191,6 @@ jobs:
         run: |
           which lake
 
-      - uses: actions/checkout@v7.0.1
-
       - name: Install the test projects' toolchains
         uses: nick-fields/retry@v4.0.0
         with:
@@ -203,7 +203,10 @@ jobs:
               elan run --install "$tc" lean --version < /dev/null
             done
 
+      # The summary reads this step's outcome to tell whether the setup steps succeeded, so it stays
+      # the last setup step.
       - name: Restore the prebuilt test projects
+        id: restore
         uses: actions/cache/restore@v6.1.0
         with:
           path: |
@@ -278,6 +281,7 @@ jobs:
         env:
           SHARD_NAME: ${{ matrix.name }}
           EXPECTED_VERSIONS: ${{ matrix.expected }}
+          SUBVERSO_CI_SETUP: ${{ steps.restore.outcome }}
         run: |
           # shellcheck disable=SC2086 # the version list is split into arguments on purpose
           bash ci/summarize.sh "$SHARD_NAME" $EXPECTED_VERSIONS

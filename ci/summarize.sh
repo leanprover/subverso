@@ -7,6 +7,9 @@
 # with status 1 unless every given version has a passing result, so a version that didn't run
 # fails the job. Each result is deleted once it is read, so a summary only covers the runs since
 # the summary before it.
+#
+# SUBVERSO_CI_SETUP holds the outcome of the job's setup. When it is set to anything other than
+# `success`, a version without a result is reported as not run because the setup failed.
 
 set -euo pipefail
 
@@ -20,6 +23,7 @@ shift
 work="${SUBVERSO_CI_WORK:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/subverso-ci}"
 out="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 ok=true
+setup="${SUBVERSO_CI_SETUP:-success}"
 
 {
   echo "### $title"
@@ -27,6 +31,10 @@ ok=true
   echo "| Lean | Modules | Result | Time |"
   echo "| --- | --- | --- | --- |"
 } >> "$out"
+
+if [ "$setup" != success ]; then
+  echo "::error title=$title::The job's setup failed, so no Lean version ran. The first failed step has the cause."
+fi
 
 for version in "$@"; do
   slot_name="$(printf '%s' "$version" | tr -c 'A-Za-z0-9.' '-')"
@@ -37,7 +45,11 @@ for version in "$@"; do
     time="$((seconds / 60))m $((seconds % 60))s"
   else
     modules="?"
-    outcome="did not run"
+    if [ "$setup" = success ]; then
+      outcome="did not run"
+    else
+      outcome="setup failed"
+    fi
     time=""
     # A version that was stopped has a log and no result. Its log goes with the failed ones.
     if [ -f "$work/logs/$slot_name.log" ]; then
