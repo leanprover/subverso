@@ -134,6 +134,10 @@ run_checks() {
   if [ "$(printf '%s\n' 4.23.0 "$version" | sort -V | head -n 1)" = 4.23.0 ]; then
     stage="artifact cache test"
     ci/test-artifact-cache.sh "$modules"
+
+    # The highlighted facet traces all import artifacts from Lean 4.23 on.
+    stage="imported docstring test"
+    ci/test-imported-docstrings.sh "$modules"
   fi
 }
 
