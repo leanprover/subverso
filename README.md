@@ -91,14 +91,14 @@ $ subverso-extract-mod MODNAME OUT.json
 ```
 
 to extract metadata about module `MODNAME` into `OUT.json`. The
-resulting JSON file contains an array of objects. Lean modules are
-sequences of commands, and each object represents one of them. The
-objects have the following keys:
+resulting JSON file is an object containing the fields `data`, the lookup
+tables that the items refer to, and `items`, an array of objects. Lean
+modules are sequences of commands, and each object in `items` represents
+one of them. The objects have the following keys:
+ * `range` - the source positions where the command starts and ends, as `start` and `end` objects with `line` and `column` fields (one-based, with columns counted in Unicode code points), or `null`
  * `kind` - the syntax kind of the command
  * `defines` - names defined by the command (useful e.g. for automatic hyperlink insertion in rendered HTML)
- * `code` - the internal SubVerso JSON format for the highlighted
-   code, including proof states, which is intended to be deserialized
-   using the `FromJson Highlighted` instance from SubVerso.
+ * `code` - a key into `data`, which holds the highlighted code of the command, including proof states. To read a whole file, deserialize it with the `FromJson Module` instance (`SubVerso.Module.Module`), which resolves the keys, rather than deserializing `code` directly as `Highlighted`.
    
 The `highlighted` facet for a package, library, or module builds
 highlighted sources. It runs `subverso-extract-mod` on each module and
@@ -112,9 +112,10 @@ version boundaries. Verso uses this feature to attempt to highlight
 code samples in Markdown module docstrings when using its "literate
 Lean" blog post feature.
 
-To start up the helper, run `subverso-helper`. It communicates with a
-protocol reminiscent of JSON-RPC, but this is an implementation
-detail - it should be used via the API in `SubVerso.Helper`. It can
+To start up the helper, run `subverso-helper MODNAME`, where `MODNAME` is the
+name of the module to work in; the helper takes exactly one argument. It
+communicates with a protocol reminiscent of JSON-RPC, but this is an
+implementation detail - it should be used via the API in `SubVerso.Helper`. It can
 presently be used to elaborate and highlight terms in the context of a
 module.
  
